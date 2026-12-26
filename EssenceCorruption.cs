@@ -23,8 +23,10 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
 {
     private const string MonolithPath = "Metadata/MiscellaneousObjects/Monolith";
     private const string VaalOrb = "Vaal Orb", VaalOrbPath = "Metadata/Items/Currency/CurrencyCorrupt";
+    private const string ExaltedOrbPath = "Metadata/Items/Currency/CurrencyAddModToRare";
     private const double ExaltCost = 1; // Ninja Price values are in Exalted Orbs
-    private const int LatticesMinLevel = 75, PatternsMinLevel = 70;
+    private const int LatticesMinLevel = 75, PatternsMinLevel = 70, DesertBiome = 6, FaridunCityBiome = 8, DoryaniChance = 13;
+    private const double BasePerfectChance = 0.2;
 
     private static readonly Regex Markup = new("<<.*?>>", RegexOptions.Compiled);
     private static readonly Regex Hidden = new(@"(\d+) other Essence", RegexOptions.Compiled);
@@ -56,9 +58,14 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
         // Offsets are from the label's top left corner to the right end of the row, vertically centered.
         public List<(Vector2 Offset, EssenceDef Essence)> Rows = new();
         public Vector2 HiddenOffset;
-        public int HiddenCount;
+        /// <summary>All essences: from game memory, or only the label's rows while Unread is above 0.</summary>
+        public EssenceDef[] Essences = Array.Empty<EssenceDef>();
+        public EssenceDef[] Hidden = Array.Empty<EssenceDef>();
+        public int Unread;
         public bool Corrupted;
         public int Exalted;
+        public bool NoExaltOnYou;
+        public uint MonsterId;
         public string Key = "";
         public volatile PlanResult[]? Plans;
     }
@@ -66,8 +73,13 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
     private readonly SettingsMenu _menu = new();
     private readonly Dictionary<uint, Monolith> _monoliths = new();
     private readonly OutcomeTracker _tracker = new();
-    private readonly Dictionary<uint, (Entity Entity, long Seen)> _known = new();
-    private int? _vaalOrbs;
+    private readonly Dictionary<uint, (Entity Entity, long Seen, (int, int) Key, uint MonsterId)> _known = new();
+    private readonly HashSet<uint> _watchedMonsters = new();
+    private readonly Dictionary<uint, EssenceDef[]> _carried = new();
+    private readonly List<(string Name, EssenceDef[] Essences)> _released = new();
+    private GameReads _reads = null!;
+    private bool _memoryChecked;
+    private int? _vaalOrbs, _exaltedOrbs;
 
     private Func<BaseItemType, double>? _ninja;
     private BaseItemType?[]? _bases;
@@ -88,7 +100,11 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
 
     public override bool Initialise()
     {
+        _reads = new GameReads(GameController);
+        // A preset saved by an older version may not exist any more.
+        if (!Settings.Odds.Preset.Values.Contains(Settings.Odds.Preset.Value)) Settings.Odds.Preset.Value = OddsSettings.Tested;
         _menu.Tab("Status", DrawStatus);
+        GameController.PluginBridge.SaveMethod("EssenceCorruption.Report", (Func<string>)Report);
         return true;
     }
 
@@ -99,6 +115,9 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
         _monoliths.Clear();
         _tracker.Clear();
         _known.Clear();
+        _watchedMonsters.Clear();
+        _carried.Clear();
+        _released.Clear();
         _nextAtlas = 0;
     }
 
@@ -112,7 +131,9 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
             if (now >= _nextAtlas) { _nextAtlas = now + 2000; RefreshAtlas(); }
             if (now < _nextScan) return;
             _nextScan = now + 50;
+            if (now >= _nextOrbCount && (_monoliths.Count > 0 || _known.Count > 0)) { _nextOrbCount = now + 200; CountOrbs(); }
             Scan();
+            FindReleased();
             TrackOutcomes(now);
             _fault = "";
         }
@@ -147,7 +168,7 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
         if (!manual.AutoRead.Value)
         {
             _lattices = manual.Lattices.Value ?? AtlasSettings.None;
-            _extraChance = manual.ExtraCorruption.Value / 100.0;
+            _extraChance = Math.Min(1, (manual.ExtraCorruption.Value + (manual.Doryani.Value ? DoryaniChance : 0)) / 100.0);
             _exaltLimit = manual.ExaltLimit.Value;
             _perfectChance = manual.PerfectChance.Value / 100.0;
             string? dowsing = AtlasSettings.DowsingOptions.FirstOrDefault(o => o.Option == manual.Dowsing.Value).Group;
@@ -158,14 +179,23 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
         }
         var stats = GameController.IngameState.ServerData.AtlasStats;
         if (stats == null || stats.Count == 0) { _atlasNote = "atlas stats are not available"; return; }
-        int Get(GameStat s) => stats.TryGetValue(s, out int v) ? v : 0;
+        var masters = _reads.MasterStats();
+        int Get(GameStat s) => (stats.TryGetValue(s, out int v) ? v : 0) + (masters?.GetValueOrDefault(s) ?? 0);
         int level = GameController.Area.CurrentArea?.RealLevel ?? 0;
 
-        _extraChance = Math.Clamp(Get(GameStat.MapEssencePctChanceDoubleCorrupted) / 100.0, 0, 1);
+        int doryani = masters?.GetValueOrDefault(GameStat.MapEssencePctChanceDoubleCorrupted) ?? (manual.Doryani.Value ? DoryaniChance : 0);
+        if (masters != null && manual.Doryani.Value != doryani > 0) manual.Doryani.Value = doryani > 0;
+        int extra = stats.TryGetValue(GameStat.MapEssencePctChanceDoubleCorrupted, out int e) ? e : 0;
+        if (manual.ExtraCorruption.Value != extra) manual.ExtraCorruption.Value = extra;
+        _extraChance = Math.Clamp((extra + doryani) / 100.0, 0, 1);
         _exaltLimit = Get(GameStat.MapExaltsCanBeAppliedToEssencesLimit);
         // The game calls Perfect "greater" internally: a monolith's has_greater state is only set with a Perfect essence.
-        int perfect = Math.Clamp(Get(GameStat.MapEssenceGreaterEssencePct), 0, 100);
-        _perfectChance = perfect / 100.0;
+        var map = GameController.IngameState.Data.MapStatsVisible;
+        int biome = map != null && map.TryGetValue(GameStat.MapHasBiome, out int b) ? b : 0;
+        bool desert = biome == DesertBiome || biome == FaridunCityBiome && Get(GameStat.MapCityFaridunAlsoCountAsDesert) > 0;
+        int more = (level >= PatternsMinLevel ? Get(GameStat.MapEssenceGreaterEssencePct) : 0) + (desert ? Get(GameStat.MapDesertEssenceGreaterEssencePct) : 0);
+        _perfectChance = Math.Clamp(BasePerfectChance * (1 + more / 100.0), 0, 1);
+        int perfect = (int)Math.Round(_perfectChance * 100);
         if (manual.PerfectChance.Value != perfect) manual.PerfectChance.Value = perfect;
         string detected =
             Get(GameStat.MapEssenceCorruptionCannotReleaseMonsters) > 0 ? AtlasSettings.A :
@@ -185,13 +215,12 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
         Show(manual.Lattices, detected);
         Show(manual.Dowsing, Picked(AtlasSettings.DowsingOptions));
         Show(manual.Patterns, Picked(AtlasSettings.PatternsOptions));
-        int extra = Get(GameStat.MapEssencePctChanceDoubleCorrupted);
-        if (manual.ExtraCorruption.Value != extra) manual.ExtraCorruption.Value = extra;
         if (manual.ExaltLimit.Value != _exaltLimit) manual.ExaltLimit.Value = _exaltLimit;
 
         var boosted = Catalog.Families.Where((_, i) => _familyWeights[i] > 1).Select(f => f.Name);
         _atlasNote = $"read from the game: Corrupted Lattices {detected}" + (_lattices != detected ? $" (inactive below area level {LatticesMinLevel})" : "")
-            + $", extra corruption {Pct(_extraChance)}, Exalted Orbs per monster: {_exaltLimit}, boosted types: {string.Join(", ", boosted.DefaultIfEmpty("none"))}";
+            + $", extra corruption {Pct(_extraChance)}, added essence is Perfect {Pct(_perfectChance)}{(desert ? " (Desert)" : "")}, Exalted Orbs per monster: {_exaltLimit}, boosted types: {string.Join(", ", boosted.DefaultIfEmpty("none"))}"
+            + (masters == null ? ". Doryani's Science not read yet: open the Atlas and its Masters panel once" : "");
     }
 
     private static void Show(ListNode node, string value)
@@ -208,6 +237,8 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
             if (entity?.Path == null || !entity.Path.StartsWith(MonolithPath, StringComparison.Ordinal)) continue;
             var root = label!.Label;
             if (root == null) continue;
+            uint monsterId = _reads.MonsterId(entity);
+            if (GameReads.Imprisoned(GameReads.Monster(monsterId)) == false) continue; // released: nothing left to decide
 
             var origin = root.GetClientRect().TopLeft;
             Vector2 Offset(Element row) { var r = row.GetClientRect(); return new Vector2(r.Right, r.Center.Y) - origin; }
@@ -230,12 +261,40 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
             mono.Label = root;
             mono.Rows = rows;
             mono.HiddenOffset = hiddenOffset;
-            mono.HiddenCount = hidden;
+            var labelled = rows.Select(r => r.Item2).ToArray();
+            var all = _reads.Essences(entity);
+            // Trusted once the list has matched a label: after a game patch the memory layout may be different.
+            _memoryChecked |= all != null && all.Length == rows.Count + hidden && labelled.All(all.Contains);
+            if (!_memoryChecked) all = null;
+            mono.Essences = all ?? labelled;
+            mono.Unread = all == null ? hidden : 0;
+            var rest = mono.Essences.ToList();
+            foreach (var shown in labelled) rest.Remove(shown);
+            mono.Hidden = hidden > 0 ? rest.ToArray() : Array.Empty<EssenceDef>();
+            mono.MonsterId = monsterId;
+            if (monsterId != 0) _watchedMonsters.Add(monsterId);
             mono.Corrupted = State(entity, "is_corrupted") > 0;
             mono.Exalted = (int)State(entity, "exalted_count");
             Evaluate(mono);
         }
         foreach (var id in _monoliths.Keys.Where(k => !seen.Contains(k)).ToList()) _monoliths.Remove(id);
+    }
+
+    private void FindReleased()
+    {
+        _released.Clear();
+        foreach (var id in _watchedMonsters.ToList())
+        {
+            var monster = GameReads.Monster(id);
+            if (monster == null || GameReads.Imprisoned(monster) == true) continue;
+            if (!_carried.TryGetValue(id, out var essences))
+            {
+                if (GameReads.Carried(monster) is not { } read) continue;
+                _carried[id] = essences = read;
+            }
+            if (monster.IsAlive) _released.Add((string.IsNullOrEmpty(monster.RenderName) ? "Released monster" : monster.RenderName, essences));
+            else _watchedMonsters.Remove(id);
+        }
     }
 
     private static long State(Entity entity, string name) =>
@@ -246,17 +305,19 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
         if (mono.Corrupted) { mono.Plans = null; mono.Key = ""; return; }
         if (_vaalCost <= 0 || _prices.All(p => p <= 0)) return;
 
-        var weights = Settings.Odds.Current();
-        if (_lattices == AtlasSettings.A) weights = weights with { Nothing = 0, Release = 0 };
+        var weights = Settings.Odds.Current(_lattices == AtlasSettings.A);
         if (weights.Total <= 0) { mono.Plans = null; mono.Key = ""; return; }
 
         var input = new SimInput(
-            mono.Rows.Select(r => r.Essence.Index).ToArray(), _prices, _familyWeights, weights,
+            mono.Essences.Select(x => x.Index).ToArray(), _prices, _familyWeights, weights,
             _lattices == AtlasSettings.C ? 2 : 1, _extraChance,
-            _lattices == AtlasSettings.B ? 0.25 : 0, Settings.Odds.UpgradeAll.Value, _vaalCost) { PerfectChance = _perfectChance };
-        int exalts = Math.Max(0, _exaltLimit - mono.Exalted);
+            _lattices == AtlasSettings.B ? 0.25 : 0, Settings.Odds.ExtraUpgrade(), _vaalCost) { PerfectChance = _perfectChance };
+        int exalts = Math.Max(0, _exaltLimit - mono.Exalted), usable = exalts;
+        if (Settings.Advice.NeedExalt.Value && _exaltedOrbs is { } carried) usable = Math.Min(exalts, carried);
+        mono.NoExaltOnYou = exalts > 0 && usable == 0;
+        exalts = usable;
         string key = string.Join(";", exalts, string.Join(",", input.Essences), string.Join(",", _prices), string.Join(",", _familyWeights),
-            weights, input.Corruptions, _extraChance, input.DuplicateChance, input.UpgradeAll, _vaalCost, _perfectChance);
+            weights, input.Corruptions, _extraChance, input.DuplicateChance, input.ExtraUpgradeChance, _vaalCost, _perfectChance);
         if (key == mono.Key) return;
         mono.Key = key;
         // Off the game thread: a full evaluation is a few hundred thousand simulated corruptions.
@@ -272,9 +333,9 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
     private void TrackOutcomes(long now)
     {
         if (!Settings.Odds.LogOutcomes.Value) { _tracker.Clear(); _known.Clear(); return; }
-        foreach (var mono in _monoliths.Values) _known[mono.Id] = (mono.Entity, now);
+        foreach (var mono in _monoliths.Values)
+            _known[mono.Id] = (mono.Entity, now, ((int)mono.Entity.GridPos.X, (int)mono.Entity.GridPos.Y), mono.MonsterId);
         if (_known.Count == 0) return;
-        if (now >= _nextOrbCount) { _nextOrbCount = now + 200; _vaalOrbs = CountVaalOrbs(); }
 
         var sightings = new List<Sighting>();
         foreach (var (id, known) in _known.ToList())
@@ -282,18 +343,20 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
             _monoliths.TryGetValue(id, out var mono);
             if (mono == null && now - known.Seen > 15000) { _known.Remove(id); continue; }
             var e = known.Entity;
-            if (!e.IsValid) continue;
-            var grid = e.GridPos;
-            sightings.Add(new(((int)grid.X, (int)grid.Y), mono == null ? null : Names(mono),
-                mono?.Corrupted ?? State(e, "is_corrupted") > 0, e.IsOpened, mono?.Exalted ?? 0, e.DistancePlayer));
+            var carried = _carried.GetValueOrDefault(known.MonsterId)?.Select(x => x.Name).ToArray();
+            sightings.Add(e.IsValid
+                ? new(known.Key, mono == null ? null : Names(mono), mono?.Corrupted ?? State(e, "is_corrupted") > 0, e.IsOpened, mono?.Exalted ?? 0, e.DistancePlayer, carried)
+                : new(known.Key, null, false, true, 0, float.MaxValue, carried));
         }
         foreach (var o in _tracker.Update(now, sightings, _vaalOrbs)) Log(o);
     }
 
-    private int? CountVaalOrbs()
+    private void CountOrbs()
     {
         var items = GameController.IngameState.ServerData.PlayerInventories?.FirstOrDefault()?.Inventory?.InventorySlotItems;
-        return items?.Where(i => i?.Item?.Path == VaalOrbPath).Sum(i => i.Item.GetComponent<Stack>()?.Size ?? 0);
+        int? Count(string path) => items?.Where(i => i?.Item?.Path == path).Sum(i => i.Item.GetComponent<Stack>()?.Size ?? 0);
+        _vaalOrbs = Count(VaalOrbPath);
+        _exaltedOrbs = Count(ExaltedOrbPath);
     }
 
     private void Log(Outcome o)
@@ -303,21 +366,22 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
         {
             time = DateTime.Now, orb = o.Orb, before = o.Before, after = o.After, gone = o.Gone, seenMs = o.SeenMs,
             lattices = _lattices, extraChance = _extraChance,
+            perfectChance = _perfectChance, areaLevel = GameController.Area.CurrentArea?.RealLevel ?? 0,
         }) + Environment.NewLine);
         _logged++;
     }
 
     private static string[] Names(Monolith m)
     {
-        var names = m.Rows.Select(r => r.Essence.Name);
-        return (m.HiddenCount > 0 ? names.Append($"+{m.HiddenCount} hidden") : names).ToArray();
+        var names = m.Essences.Select(e => e.Name);
+        return (m.Unread > 0 ? names.Append($"+{m.Unread} hidden") : names).ToArray();
     }
 
     // ---- drawing ----
 
     public override void Render()
     {
-        if (!GameController.InGame || _monoliths.Count == 0) return;
+        if (!GameController.InGame || _monoliths.Count == 0 && _released.Count == 0) return;
         var ui = GameController.IngameState.IngameUi;
         if (ui.FullscreenPanels.Any(p => p.IsVisible) || ui.LargePanels.Any(p => p.IsVisible)) return;
         var window = GameController.Window.GetWindowRectangleTimeCache;
@@ -331,6 +395,7 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
             if (Settings.Overlay.ShowPrices.Value) DrawPrices(mono, origin);
             if (Settings.Overlay.ShowPanel.Value) DrawPanel(mono, origin.X + MathF.Round(rect.Width / 2), origin.Y, window.Width);
         }
+        if (Settings.Overlay.ShowReleased.Value) DrawReleased(window.Width);
     }
 
     private void DrawPrices(Monolith mono, Vector2 origin)
@@ -343,8 +408,36 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
                 text += " -> " + Num(_prices[essence.Index + 1]);
             DrawBeside(origin + offset, text);
         }
-        if (mono.HiddenCount > 0) DrawBeside(origin + mono.HiddenOffset, "?");
+        if (mono.Unread > 0) DrawBeside(origin + mono.HiddenOffset, "?");
+        float line = Graphics.MeasureText("Ag").Y;
+        for (int i = 0; i < mono.Hidden.Length; i++)
+            DrawBeside(origin + mono.HiddenOffset + new Vector2(0, i * line), $"{Short(mono.Hidden[i])}  {Price(mono.Hidden[i])}");
     }
+
+    private void DrawReleased(float windowWidth)
+    {
+        float line = Graphics.MeasureText("Ag").Y + 2, pad = line * 0.5f, y = line * 3;
+        foreach (var (name, essences) in _released)
+        {
+            var title = $"{name}: {Num(essences.Sum(e => _prices[e.Index]))} ex";
+            float nameWidth = essences.Max(e => Graphics.MeasureText(Short(e)).X) + line, width = nameWidth + essences.Max(e => Graphics.MeasureText(Price(e)).X);
+            width = Math.Max(width, Graphics.MeasureText(title).X) + pad * 2;
+            var corner = Rounded((windowWidth - width) / 2, y);
+            float height = line * (essences.Length + 1) + pad * 2;
+            Graphics.DrawBox(corner, corner + new Vector2(width, height), Settings.Overlay.Background.Value, 3);
+            Graphics.DrawText(title, corner + new Vector2(pad, pad), Settings.Overlay.Good.Value);
+            for (int i = 0; i < essences.Length; i++)
+            {
+                var at = corner + new Vector2(pad, pad + line * (i + 1));
+                Graphics.DrawText(Short(essences[i]), at, Settings.Overlay.Text.Value);
+                Graphics.DrawText(Price(essences[i]), at + new Vector2(nameWidth, 0), Settings.Overlay.Text.Value);
+            }
+            y += height + pad;
+        }
+    }
+
+    private static string Short(EssenceDef e) => e.Name.Replace("Essence of ", "");
+    private string Price(EssenceDef e) => _prices[e.Index] > 0 ? Num(_prices[e.Index]) : "?";
 
     private void DrawBeside(Vector2 at, string text)
     {
@@ -361,7 +454,7 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
         string verdict;
         Color verdictColor;
 
-        double current = mono.Rows.Sum(r => _prices[r.Essence.Index]);
+        double current = mono.Essences.Sum(e => _prices[e.Index]);
         left.Add(("Current value", Num(current) + " ex", text));
         if (mono.Corrupted) { verdict = "ALREADY CORRUPTED"; verdictColor = text; }
         else if (mono.Plans is not { Length: > 0 } plans)
@@ -371,9 +464,9 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
         }
         else
         {
-            var best = plans[0];
-            bool worth = best.Result.Profit > Settings.Overlay.MinProfit.Value;
-            // The upper rows always describe the best plan, also when even that one is not worth the orbs.
+            // The upper rows describe the advised plan, or the best one when none is worth the orbs.
+            var (best, reason) = Settings.Advice.Rules().Pick(plans);
+            bool worth = reason == null;
             var r = best.Result;
             left.Add(("Orb cost", Num(best.Cost) + " ex", text));
             left.Add(("Chance to profit", Pct(r.ProfitChance), good));
@@ -397,7 +490,8 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
                 right.Add(Row("Vaal only", Plan.Corrupt));
                 right.Add(Row("Exalt only", Plan.Exalt));
             }
-            verdict = !worth ? "LEAVE AS IS" : best.Plan switch
+            if (mono.NoExaltOnYou) right.Add(("Exalted Orbs", "none on you", bad));
+            verdict = !worth ? "LEAVE AS IS: " + reason : best.Plan switch
             {
                 Plan.ExaltThenCorrupt => "1. EXALT   2. CORRUPT",
                 Plan.Exalt => "EXALT, DO NOT CORRUPT",
@@ -405,7 +499,7 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
             };
             verdictColor = worth ? good : bad;
         }
-        if (mono.HiddenCount > 0) verdict += $"  (+{mono.HiddenCount} hidden, not counted)";
+        if (mono.Unread > 0) verdict += $"  (+{mono.Unread} hidden, not counted)";
 
         float line = Graphics.MeasureText("Ag").Y + 2, gap = line * 0.6f, pad = line * 0.5f;
         float W(IEnumerable<string> s) => s.Select(x => Graphics.MeasureText(x).X).DefaultIfEmpty(0).Max();
@@ -445,12 +539,28 @@ public class EssenceCorruption : BaseSettingsPlugin<EssenceCorruptionSettings>
         ImGui.TextWrapped("Atlas: " + _atlasNote);
         ImGui.TextWrapped($"Imprisoned monsters on screen: {_monoliths.Count}");
         ImGui.TextWrapped($"Orbs logged this session: {_logged} (outcomes.jsonl in {ConfigDirectory}). Vaal Orbs in inventory: {_vaalOrbs?.ToString() ?? "not read"}");
+        ImGui.TextWrapped("Essence list from game memory: " + (_memoryChecked ? "matches the label, in use" : "not confirmed yet, using the label only"));
         if (_fault != "") ImGui.TextColored(new Vector4(1f, 0.4f, 0.3f, 1f), "Last error: " + _fault);
         ImGui.Separator();
         ImGui.TextWrapped("Model: an upgrade raises Lesser > normal > Greater > Perfect > a random Hysteria, Delirium, Horror or Insanity. "
-            + "An Exalted Orb adds one essence and only works before the corruption. A reroll keeps each essence's tier. A released monster still drops its essences but cannot be corrupted again. "
-            + "Abyss and Breach essences are never changed. Outcome odds are estimates, not game data.");
+            + "An Exalted Orb adds one essence and only works before the corruption. A reroll keeps each essence's tier, except that Corrupted, Abyss, Breach, Sanguar and Bloodbound essences become Perfect ones. A released monster still drops its essences but cannot be corrupted again. "
+            + "An upgrade never changes those. Outcome odds are estimates, not game data.");
     }
+
+    /// <summary>What the plugin sees right now, as JSON, for checking it from outside after a game patch.</summary>
+    private string Report() => JsonConvert.SerializeObject(new
+    {
+        memoryList = _memoryChecked, atlas = _atlasNote, lattices = _lattices, extra = _extraChance, perfect = _perfectChance,
+        vaalOrbs = _vaalOrbs, exaltedOrbs = _exaltedOrbs, prices = _priceNote, fault = _fault,
+        mastersRead = _reads.MasterStats()?.ToDictionary(s => s.Key.ToString(), s => s.Value),
+        monoliths = _monoliths.Values.ToList().Select(m => new
+        {
+            m.Id, m.MonsterId, imprisoned = GameReads.Imprisoned(GameReads.Monster(m.MonsterId)), m.Corrupted, m.Exalted, m.Unread,
+            label = m.Rows.Select(r => r.Essence.Name), memory = _reads.Essences(m.Entity)?.Select(x => x.Name), hidden = m.Hidden.Select(x => x.Name),
+            plans = m.Plans?.Select(p => $"{p.Plan} {Signed(p.Result.Profit)}, profit {Pct(p.Result.ProfitChance)}"),
+        }),
+        released = _released.ToList().Select(r => new { r.Name, essences = r.Essences.Select(x => x.Name) }),
+    });
 
     private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
     private static string Num(double v) => v >= 100 ? v.ToString("0", Inv) : v.ToString("0.##", Inv);

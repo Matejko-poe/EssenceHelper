@@ -25,7 +25,7 @@ public static class Catalog
     };
     private static readonly string[] CorruptedNames =
         { "Essence of Hysteria", "Essence of Delirium", "Essence of Horror", "Essence of Insanity" };
-    private static readonly string[] SpecialNames = { "Essence of the Abyss", "Essence of the Breach" };
+    private static readonly string[] SpecialNames = { "Essence of the Abyss", "Essence of the Breach", "Essence of the Sanguar", "Bloodbound Essence" };
 
     public static readonly EssenceDef[] All = Build();
     public static readonly int[] Corrupted = All.Where(e => e.Kind == EssenceKind.Corrupted).Select(e => e.Index).ToArray();
@@ -51,12 +51,21 @@ public sealed record OutcomeWeights(double Upgrade, double Add, double Reroll, d
 {
     public double Total => Upgrade + Add + Reroll + Nothing + Release;
     public double UpgradeShare => Total > 0 ? Upgrade / Total : 0;
+
+    /// <summary>The same odds when a corruption always changes the essences. Either the released and unchanged share goes
+    /// to add and reroll in equal parts and upgrades stay as rare as before, or all three grow in proportion.</summary>
+    public OutcomeWeights AlwaysChanges(bool upgradeStays)
+    {
+        double half = upgradeStays ? (Nothing + Release) / 2 : 0;
+        return this with { Add = Add + half, Reroll = Reroll + half, Nothing = 0, Release = 0 };
+    }
 }
 
 public sealed record SimInput(
     int[] Essences, double[] Prices, double[] FamilyWeights, OutcomeWeights Weights,
-    int Corruptions, double ExtraCorruptionChance, double DuplicateChance, bool UpgradeAll, double Cost)
+    int Corruptions, double ExtraCorruptionChance, double DuplicateChance, double ExtraUpgradeChance, double Cost)
 {
+    // ExtraUpgradeChance: an upgrade raises one random essence, and each other one too with this chance.
     /// <summary>Exalted Orbs used before the corruption; each adds one essence.</summary>
     public int Exalts { get; init; }
     /// <summary>Chance that an added essence is Perfect instead of Greater.</summary>
@@ -72,6 +81,28 @@ public sealed record SimResult(
 public enum Plan { Corrupt, Exalt, ExaltThenCorrupt }
 
 public sealed record PlanResult(Plan Plan, double Cost, SimResult Result);
+
+public enum RiskMode { ExpectedValue, ProfitChance, LimitLoss }
+
+/// <summary>When a plan is worth the orbs. The chance and loss limits only apply to plans that use a Vaal Orb.</summary>
+public sealed record RiskRules(RiskMode Mode, double MinProfit, double MinProfitChance, double MaxAverageLoss)
+{
+    /// <summary>The best plan that passes, or the best one overall with the reason why it does not.</summary>
+    public (PlanResult Plan, string? Reason) Pick(PlanResult[] plans)
+    {
+        foreach (var p in plans) if (Reject(p) == null) return (p, null);
+        return (plans[0], Reject(plans[0]));
+    }
+
+    private string? Reject(PlanResult p)
+    {
+        if (p.Result.Profit <= MinProfit) return "expected profit too low";
+        if (p.Plan == Plan.Exalt) return null;
+        if (Mode == RiskMode.ProfitChance && p.Result.ProfitChance < MinProfitChance) return "chance to profit too low";
+        if (Mode == RiskMode.LimitLoss && -p.Result.AverageLoss > MaxAverageLoss) return "average loss too high";
+        return null;
+    }
+}
 
 public static class Simulator
 {
@@ -153,13 +184,13 @@ public static class Simulator
     {
         var w = input.Weights;
         double roll = rng.NextDouble() * w.Total;
-        if ((roll -= w.Upgrade) < 0) { upgraded |= Upgrade(held, input.UpgradeAll, rng); return true; }
+        if ((roll -= w.Upgrade) < 0) { upgraded |= Upgrade(held, input.ExtraUpgradeChance, rng); return true; }
         if ((roll -= w.Add) < 0) { Add(held, input, rng); return true; }
         if ((roll -= w.Reroll) < 0) { Reroll(held, input.FamilyWeights, rng); return true; }
         return (roll -= w.Nothing) < 0;
     }
 
-    private static bool Upgrade(List<int> held, bool all, Random rng)
+    private static bool Upgrade(List<int> held, double others, Random rng)
     {
         int regular = 0;
         foreach (int i in held) if (Catalog.All[i].Kind == EssenceKind.Regular) regular++;
@@ -169,7 +200,7 @@ public static class Simulator
         {
             var e = Catalog.All[held[k]];
             if (e.Kind != EssenceKind.Regular) continue;
-            if (all || pick == 0)
+            if (pick == 0 || others > 0 && rng.NextDouble() < others)
                 held[k] = e.Tier < Catalog.Perfect ? e.Index + 1 : Catalog.Corrupted[rng.Next(Catalog.Corrupted.Length)];
             pick--;
         }
@@ -177,6 +208,7 @@ public static class Simulator
     }
 
     // Seen in game: an Exalted Orb added a Perfect essence to three Greater ones, so from Greater up the tier is rolled.
+    // None of 16 logged additions repeated a type already on the monster.
     // Below that (low level areas) the new essence takes the tier of a random one already on the monster.
     private static void Add(List<int> held, SimInput input, Random rng)
     {
@@ -193,17 +225,14 @@ public static class Simulator
         if (PickFamily(input.FamilyWeights, used, rng) is var f and >= 0) held.Add(f * 4 + tier);
     }
 
+    // Seen in game: a reroll left a Greater and a Perfect Essence of Sorcery together, so each type is drawn on its own.
+    // Corrupted and special essences count as Perfect here, as in zyeesi's EssenceHelper.
     private static void Reroll(List<int> held, double[] weights, Random rng)
     {
-        ulong used = 0;
         for (int k = 0; k < held.Count; k++)
         {
             var e = Catalog.All[held[k]];
-            if (e.Kind != EssenceKind.Regular) continue;
-            int f = PickFamily(weights, used, rng);
-            if (f < 0) return;
-            used |= 1UL << f;
-            held[k] = f * 4 + e.Tier;
+            if (PickFamily(weights, 0, rng) is var f and >= 0) held[k] = f * 4 + (e.Kind == EssenceKind.Regular ? e.Tier : Catalog.Perfect);
         }
     }
 

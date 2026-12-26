@@ -4,10 +4,11 @@ using System.Linq;
 
 namespace EssenceCorruption;
 
-/// <summary>What one scan saw of an imprisoned monster. Names is null when its label is not on screen.</summary>
-public sealed record Sighting((int X, int Y) Key, string[]? Names, bool Corrupted, bool Opened, int Exalted, float Distance);
+/// <summary>What one scan saw of an imprisoned monster. Names is null when its label is not on screen; Carried is what the
+/// monster holds once it is released.</summary>
+public sealed record Sighting((int X, int Y) Key, string[]? Names, bool Corrupted, bool Opened, int Exalted, float Distance, string[]? Carried = null);
 
-/// <summary>After is null when the monster was gone before the new essences could be read. SeenMs is how long the
+/// <summary>After is null when the essences could not be read any more. SeenMs is how long the
 /// corrupted label was visible; a short time means the monster was released right away.</summary>
 public sealed record Outcome(string Orb, string[] Before, string[]? After, bool Gone, long SeenMs);
 
@@ -16,7 +17,7 @@ public sealed record Outcome(string Orb, string[] Before, string[]? After, bool 
 /// may replace the monolith's entity.</summary>
 public sealed class OutcomeTracker
 {
-    private const long SettleMs = 1500, OrbWindowMs = 5000, ForgetMs = 10000;
+    private const long SettleMs = 1500, OrbWindowMs = 5000, CarriedMs = 3000, ForgetMs = 10000;
     private const float OrbRange = 150;
 
     private sealed class Watch
@@ -78,16 +79,20 @@ public sealed class OutcomeTracker
         {
             var s = byKey.GetValueOrDefault(key);
             bool label = s?.Names != null;
+            var carried = label ? null : s?.Carried;
+            // A released monster can take a moment to show its essences.
+            bool waiting = !label && carried == null && now - w.LabelSeen < CarriedMs;
             if (w.CorruptedAt >= 0)
             {
-                if (label && now - w.CorruptedAt < SettleMs) continue;
-                outcomes.Add(new("corrupt", w.Before, w.After, !label, w.After == null ? 0 : w.LastCorrupted - w.CorruptedAt));
+                if (waiting || label && now - w.CorruptedAt < SettleMs) continue;
+                outcomes.Add(new("corrupt", w.Before, carried ?? w.After, !label, w.After == null ? 0 : w.LastCorrupted - w.CorruptedAt));
                 _watches.Remove(key);
             }
-            else if (!label && w.OrbAt >= 0 && now - w.OrbAt >= SettleMs)
+            else if (!label && w.OrbAt >= 0)
             {
+                if (waiting) continue;
                 // The label can also be gone because a panel covers it while the orb went into an item.
-                if (s == null || s.Opened) outcomes.Add(new("corrupt", w.Before, null, true, 0));
+                if (carried != null || s == null || s.Opened) outcomes.Add(new("corrupt", w.Before, carried, true, 0));
                 _watches.Remove(key);
             }
             else if (!label && now - w.LabelSeen > ForgetMs) _watches.Remove(key);
