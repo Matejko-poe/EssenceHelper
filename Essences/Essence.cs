@@ -12,7 +12,7 @@ public enum EssenceKind
     /// <summary>What upgrading a Perfect essence gives (Delirium, Horror, Hysteria, Insanity).</summary>
     Corrupted,
 
-    /// <summary>Found only on special monoliths (the Abyss, the Breach, the Sanguar).</summary>
+    /// <summary>Found only on special monoliths (the Abyss, the Breach, the Sanguar, Bloodbound Essence).</summary>
     Special,
 }
 
@@ -32,6 +32,9 @@ public sealed record Essence(string Name, int Tier, EssenceKind Kind)
     public static readonly string[] CorruptedNames = ["Delirium", "Horror", "Hysteria", "Insanity"];
     public static readonly string[] SpecialNames = ["the Abyss", "the Breach", "the Sanguar"];
 
+    /// <summary>Special essences not named "Essence of ...": Name is the whole base name.</summary>
+    public static readonly string[] SpecialFullNames = ["Bloodbound Essence"];
+
     public static IEnumerable<Essence> AllCorrupted => CorruptedNames.Select(n => new Essence(n, Perfect, EssenceKind.Corrupted));
 
     public static Essence Regular(string name, int tier) => new(name, tier, EssenceKind.Regular);
@@ -44,7 +47,7 @@ public sealed record Essence(string Name, int Tier, EssenceKind Kind)
     public bool IsRegular => Kind == EssenceKind.Regular;
 
     /// <summary>The item's base name, as the game and the price source spell it: "Perfect Essence of Ice".</summary>
-    public string BaseName => TierName.Length > 0 ? $"{TierName} {Prefix}{Name}" : Prefix + Name;
+    public string BaseName => SpecialFullNames.Contains(Name) ? Name : TierName.Length > 0 ? $"{TierName} {Prefix}{Name}" : Prefix + Name;
 
     /// <summary>"Perfect Ice", "Hysteria".</summary>
     public string ShortName => TierName.Length > 0 ? $"{TierName} {Name}" : Name;
@@ -56,6 +59,12 @@ public sealed record Essence(string Name, int Tier, EssenceKind Kind)
     public static bool TryParse(string baseName, out Essence essence)
     {
         essence = null;
+        if (SpecialFullNames.Contains(baseName))
+        {
+            essence = new Essence(baseName, Perfect, EssenceKind.Special);
+            return true;
+        }
+
         var index = baseName?.IndexOf(Prefix, StringComparison.Ordinal) ?? -1;
         if (index < 0)
             return false;
