@@ -1,0 +1,135 @@
+# EssenceHelper
+
+ExileCore2 plugin for Path of Exile 2. It shows essence prices on monoliths and tells you whether to corrupt, exalt or skip them.
+
+Requires **[NinjaPricer](https://github.com/exCore2/NinjaPricer)** for prices.
+
+## Preview
+
+Before corruption:
+
+![Essence monolith label before corruption](Sample.png)
+
+After corrupted:
+
+![Essence monolith label after corruption](Sample_Corrupted.png)
+
+Monster released:
+
+![Essence monster label on freed](Sample_Monster.png)
+
+## Features
+
+- **Prices** next to each essence, with the price after an upgrade if you want it.
+- **Hidden essences:** shows the ones the game hides behind "...and N other Essences".
+- **CORRUPT / EXALT / SKIP:** the most profitable next step, with its expected profit, chance to profit, and average win and loss.
+- **Released monster window:** the essences a released monster carries, until it dies.
+
+## How the advice works
+
+A Vaal Orb corrupts the monolith once. One of these happens:
+
+| Outcome | Chance | What it does |
+|---|---|---|
+| Freed | 30% | Releases the monster with its essences unchanged, stops further corruption |
+| Add | 30% | Adds a random Greater essence, (estimated) 20% of the time a Perfect one |
+| Reroll | 30% | Turns every essence into a random one of the same tier |
+| Upgrade | 10% | Raises one essence a tier, (estimated) 5% of the time more than one |
+
+All of these numbers are estimates.
+
+Corruption applied one at a time. You could Add a new Greater essence, and then upgrade it twice to Corrupted Essence.
+You could hit Freed and only apply 1 corruption when you have guaranteed 2 corruption from Corrupted Lattices.
+
+These data were tested off ~200 corruption results in T15 in 1.0
+
+The plugin works out every possible result and its price, then compares the average with what you have now and what the orbs cost. Monoliths with Lesser or Normal essences only get prices. If an essence or the Vaal Orb has no price, there is no advice and the overlay says what is missing.
+
+EXALT is only suggested when your Atlas passives allow it and you carry an Exalted Orb. Turn on **Corrupt only** to never see it.
+
+## What the numbers mean
+
+All prices are in Exalted Orbs (ex).
+
+| Number | Meaning |
+|---|---|
+| Current value | What the essences on the monolith are worth now |
+| Expected value | What they are worth afterwards, averaged over every possible result |
+| Cost | The Vaal Orb and any Exalted Orbs used |
+| Expected profit | Expected value - current value - cost. What you gain per monolith on average, if you did this many times |
+| Chance to profit | How often you end up with more than you started with, after the cost |
+| Average win | How much you gain on average, when you do profit |
+| Average loss | How much you lose on average, when you don't. The cost is included |
+
+For example, with a 30% chance to profit, an average win of +80 ex and an average loss of -10 ex:
+
+30% x 80 - 70% x 10 = **+17 ex expected profit**
+
+You lose 10 ex most of the time, but the wins more than make up for it. A single monolith can still go either way.
+
+## How expected value is calculated
+
+Expected value is the average worth of the monolith afterwards, where likely results count more than rare ones:
+
+1. **List every result.** Start from the essences on the monolith and apply each outcome: Freed, Add, Reroll, Upgrade.
+2. **Repeat for extra corruptions.** If your Atlas passives can corrupt again, each result goes through the outcomes again, unless it was Freed.
+3. **Price each result.** Essences we know use their own price. Random ones use the average price of everything they could become, and types your Atlas passives make more likely count more.
+4. **Average them.** Multiply each result's value by its chance, then add them all up.
+
+For example, two Perfect essences worth 2 ex and 3 ex (5 ex in total), one corruption, and a Vaal Orb that costs 4 ex. Say a random Greater averages 1.5 ex, a random Perfect 5 ex and a corrupted essence 95 ex:
+
+| Outcome | Chance | Worth afterwards | Chance x worth |
+|---|---|---|---|
+| Freed | 30% | 5 (unchanged) | 1.5 |
+| Add | 30% | 7.2 (5 + an added essence, 2.2 on average) | 2.2 |
+| Reroll | 30% | 10 (two random Perfect) | 3.0 |
+| Upgrade | 10% | about 102 (usually one becomes corrupted, rarely both) | 10.2 |
+| **Expected value** | | | **16.9** |
+
+Expected profit = 16.9 - 5 - 4 = **+7.9 ex**. Most of it comes from the 10% Upgrade, so you would usually lose a little and sometimes win big.
+
+When you can use Exalted Orbs, the same calculation is done for each option: corrupt now, exalt only, or exalt then corrupt. The advice is the first step of the most profitable option that passes your Risk settings.
+
+See [CorruptionModel.cs](Corruption/CorruptionModel.cs) for detail
+
+## Risk
+
+**Corruption > Risk** decides when corrupting is worth it. If nothing passes, the advice is SKIP.
+
+| Risk | Corrupts when | Good for |
+|---|---|---|
+| Expected value | Expected profit is at least **Minimum profit** (default 15 ex) | The most profit over many monoliths |
+| Win chance | The same, and the chance to profit is at least **Minimum win chance** (default 30%) | Winning more often, skipping rare big wins |
+| Limit loss | The same, and the average loss is at most **Maximum average loss** (default 10 ex) | Protecting monoliths that are already valuable |
+
+Maximum average loss is an average, so a single corruption can still lose more than that.
+
+These settings don't apply to using Exalted Orbs without corrupting after. That only needs an expected profit above 0.
+
+## Atlas passives
+
+These are read from the game. To set them yourself, turn off **Corruption > Read Atlas passives from game**.
+
+If a monolith says "Open Atlas and Master panels" instead of the advice, do that once. This is needed each time you start the game. Until then, Doryani's Science counts only if you tick it in the settings. To hide the warning and see the advice anyway, turn off **Corruption > Warn when Atlas passives aren't found**.
+
+| Passive | Effect on essences |
+|---|---|
+| Corrupted Lattices: always change | Never Freed; Add and Reroll become 45% each |
+| Corrupted Lattices: additional time | Corrupts a second time |
+| Intensifying Energies | 37% chance of one more corruption |
+| Doryani's Science: Archaic Corruption | 13% chance of one more corruption |
+| Crystalline Overgrowth | Added essences are Perfect more often |
+| Desert Adept | The same, in Desert areas |
+| History of the Faridun: Desert | Faridun Cities count as Desert |
+| Essence Dowsing, Crystalline Patterns | The chosen essence types appear more often |
+
+Atlas passive read in game: 
+
+![Atlas passive read in game](Sample_Atlas.png)
+
+## Debug
+
+- **Write calculation log:** saves the full calculation for each monolith.
+- **Write before / after log:** saves each corruption's result to `corruptions.csv`.
+- **Scan offsets:** checks that the plugin still reads the game correctly after a patch.
+- **Show essences of released monsters:** finds released monsters nearby and shows their essences. For when you've left an area.
