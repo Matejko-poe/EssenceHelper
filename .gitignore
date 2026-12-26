@@ -1,4 +1,4 @@
 bin/
 obj/
-CORRUPTION_MODEL.md
-CORRUPTION_FINDINGS.md
+.vs/
+*.user
